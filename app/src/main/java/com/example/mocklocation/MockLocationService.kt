@@ -3,219 +3,198 @@ package com.example.mocklocation
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.location.provider.ProviderProperties
 import android.location.Location
 import android.location.LocationManager
-import android.location.provider.ProviderProperties
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import androidx.core.location.LocationManagerCompat
+import androidx.lifecycle.LiveData
+import androidx.lifecycle.MutableLiveData
 
-/**
- * 負責執行 Mock Location 的 Foreground Service。
- * 在 Android 中，使用 LocationManager.setTestProviderLocation 需要
- * 1. 宣告並取得 ACCESS_MOCK_LOCATION 權限
- * 2. 系統開發者選項內需將本 App 設為「模擬位置應用程式」
- */
+/** Never persisted: a dead process cannot leave a saved "running" flag. */
+object MockServiceStatus {
+    private val mutable = MutableLiveData(MockStatus())
+    val status: LiveData<MockStatus> = mutable
+    fun publish(status: MockStatus) { mutable.value = status }
+}
+
 class MockLocationService : Service() {
-
-    private val CHANNEL_ID = "MockLocationServiceChannel"
-    private val NOTIFICATION_ID = 1
-    private val TAG = "MockLocationService"
-
-    private lateinit var locationManager: LocationManager
-    private val providerName = LocationManager.GPS_PROVIDER
-
-    @Volatile
-    private var isMocking = false
-    private var mockThread: Thread? = null
-
-    // 接收從 Activity 傳來的經緯度
-    private var targetLat: Double = 0.0
-    private var targetLng: Double = 0.0
+    private val handler = Handler(Looper.getMainLooper())
+    private lateinit var backend: MockBackend
+    private lateinit var session: MockSession
+    private val tick = object : Runnable {
+        override fun run() {
+            session.tick()
+            if (session.status.phase == MockPhase.RUNNING) handler.postDelayed(this, 1000)
+            else stopSelf()
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
-        locationManager = getSystemService(Context.LOCATION_SERVICE) as LocationManager
-        createNotificationChannel()
+        backend = ProviderMockBackend(AndroidMockProviderAccess(this,
+            getSystemService(Context.LOCATION_SERVICE) as LocationManager))
+        session = MockSession(backend) { status ->
+            MockServiceStatus.publish(status)
+            if (status.phase == MockPhase.ERROR) Log.e(TAG, status.detail)
+            if (status.phase == MockPhase.RUNNING) {
+                getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification(status))
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            getSystemService(NotificationManager::class.java).createNotificationChannel(
+                NotificationChannel(CHANNEL_ID, "模擬定位狀態", NotificationManager.IMPORTANCE_LOW)
+            )
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        // 從 Intent 取得欲模擬的經緯度
-        targetLat = intent?.getDoubleExtra("LAT", 0.0) ?: 0.0
-        targetLng = intent?.getDoubleExtra("LNG", 0.0) ?: 0.0
-
-        Log.d(TAG, "onStartCommand: 啟動 Mock Location, 座標: $targetLat, $targetLng")
-
-        // 啟動 Foreground Service 的 Notification
-        val notification: Notification = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Notification.Builder(this, CHANNEL_ID)
-                .setContentTitle("虛擬定位執行中")
-                .setContentText("座標: $targetLat, $targetLng")
-                .setSmallIcon(android.R.drawable.ic_menu_mylocation)
-                .build()
-        } else {
-            @Suppress("DEPRECATION")
-            Notification.Builder(this)
-                .setContentTitle("虛擬定位執行中")
-                .setContentText("座標: $targetLat, $targetLng")
-                .setSmallIcon(android.R.drawable.ic_menu_mylocation)
-                .build()
-        }
-
-        startForeground(NOTIFICATION_ID, notification)
-
-        // 設定 Test Provider，如果失敗則停止服務並提示使用者
-        if (!setupMockProvider()) {
-            val handler = android.os.Handler(android.os.Looper.getMainLooper())
-            handler.post {
-                android.widget.Toast.makeText(applicationContext, "請確認已在開發人員選項設定本APP，且手機的「定位服務(GPS)」已開啟！", android.widget.Toast.LENGTH_LONG).show()
-            }
+        handler.removeCallbacks(tick)
+        if (intent?.action == ACTION_STOP) {
             stopSelf()
             return START_NOT_STICKY
         }
-
-        // 先停止之前的推播，避免 Thread leak
-        stopMockingThread()
-
-        // 啟動每秒一次的推播執行緒
-        startMockingThread()
-
-        // 使用 START_REDELIVER_INTENT 確保重啟時能收到先前的 Intent 與座標
+        val target = Coordinates(
+            intent?.getDoubleExtra("LAT", Double.NaN) ?: Double.NaN,
+            intent?.getDoubleExtra("LNG", Double.NaN) ?: Double.NaN
+        )
+        try {
+            startForeground(NOTIFICATION_ID, notification(MockStatus(MockPhase.STARTING, target)))
+        } catch (e: Exception) {
+            MockServiceStatus.publish(MockStatus(MockPhase.ERROR, detail = "無法啟動定位服務，請檢查位置權限：" + e.message))
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        session.start(target)
+        if (session.status.phase != MockPhase.RUNNING) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        handler.postDelayed(tick, 1000)
         return START_REDELIVER_INTENT
     }
 
-    private fun setupMockProvider(): Boolean {
-        var hasSuccessfulProvider = false
-        // 加入 "fused" provider 才能成功騙過 Google Maps 與依賴 Play Services 的現代 APP
-        val providers = listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER, "fused")
-
-        for (provider in providers) {
-            try {
-                try {
-                    locationManager.removeTestProvider(provider)
-                } catch (e: Exception) {
-                    // provider 不存在，忽略
-                }
-
-                locationManager.addTestProvider(
-                    provider,
-                    false, false, false, false, true,
-                    true, true, android.location.Criteria.POWER_LOW, android.location.Criteria.ACCURACY_FINE
-                )
-                locationManager.setTestProviderEnabled(provider, true)
-                Log.d(TAG, "Test provider ($provider) added and enabled.")
-                hasSuccessfulProvider = true
-            } catch (e: SecurityException) {
-                // 部分裝置的 NETWORK_PROVIDER 會強制拋出 SecurityException，即使設定了模擬位置也一樣
-                // 我們不應該立刻 return false，而是跳過該 Provider 繼續嘗試其他的 (例如 GPS_PROVIDER)
-                Log.e(TAG, "SecurityException for $provider: 嘗試加入 Provider 失敗，可能裝置或該 Provider 不允許", e)
-            } catch (e: IllegalArgumentException) {
-                // 有些裝置可能不支援 NETWORK_PROVIDER，此時會拋出 IllegalArgumentException，不該讓整個服務崩潰
-                Log.w(TAG, "IllegalArgumentException: 無法加入 Provider $provider，可能裝置不支援", e)
-            } catch (e: Exception) {
-                Log.e(TAG, "未知的錯誤發生在加入 Provider $provider 時", e)
-            }
-        }
-
-        // 只要有任何一個 Provider (例如 GPS) 成功加入，就視為成功
-        return hasSuccessfulProvider
-    }
-
-    private fun startMockingThread() {
-        isMocking = true
-        mockThread = Thread {
-            while (isMocking) {
-                val providers = listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER, "fused")
-                val currentTime = System.currentTimeMillis()
-                val currentRealtimeNanos = SystemClock.elapsedRealtimeNanos()
-
-                for (provider in providers) {
-                    try {
-                        val mockLocation = Location(provider).apply {
-                            latitude = targetLat
-                            longitude = targetLng
-                            altitude = 0.0
-                            speed = 0f
-                            bearing = 0f
-                            time = currentTime
-                            accuracy = 3.0f // 設定一個比較真實的精確度 (3公尺)
-                            elapsedRealtimeNanos = currentRealtimeNanos
-
-                            // 嚴格的打卡系統會檢查 GPS 衛星數量，如果沒有這包資料會被判定為「無法取得GPS訊號」
-                            val bundle = android.os.Bundle()
-                            bundle.putInt("satellites", 12)
-                            bundle.putInt("satellitesInView", 15)
-                            extras = bundle
-                        }
-
-                        // 推播假座標
-                        locationManager.setTestProviderLocation(provider, mockLocation)
-                        Log.d(TAG, "Pushing mock location to $provider: $targetLat, $targetLng")
-                    } catch (e: IllegalArgumentException) {
-                        // 當此 Provider 未成功加入 test provider 時會拋出 IllegalArgumentException，忽略即可
-                    } catch (e: Exception) {
-                        Log.e(TAG, "Error pushing mock location to $provider: ${e.message}")
-                    }
-                }
-
-                try {
-                    // 暫停 1 秒
-                    Thread.sleep(1000)
-                } catch (e: InterruptedException) {
-                    Log.d(TAG, "Mocking thread interrupted")
-                    break
-                }
-            }
-        }
-        mockThread?.start()
-    }
-
-    private fun stopMockingThread() {
-        if (isMocking || mockThread != null) {
-            Log.d(TAG, "stopMockingThread: 停止先前的推播迴圈")
-            isMocking = false
-            mockThread?.interrupt()
-            mockThread = null
-        }
-    }
-
     override fun onDestroy() {
+        handler.removeCallbacks(tick)
+        // Keep the error visible rather than immediately replacing it with "stopped".
+        if (MockServiceStatus.status.value?.phase == MockPhase.ERROR) {
+            try { backend.clear() } catch (e: Exception) { Log.e(TAG, "Cleanup failed", e) }
+        } else {
+            session.stop()
+        }
+        stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()
-        Log.d(TAG, "onDestroy: 停止 Mock Location")
+    }
 
-        // 停止推播迴圈
-        stopMockingThread()
+    override fun onBind(intent: Intent?): IBinder? = null
 
-        // 必須確實呼叫 removeTestProvider 釋放 Provider，恢復真實 GPS
-        try {
-            val providers = listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER, "fused")
-            for (provider in providers) {
-                locationManager.removeTestProvider(provider)
-                Log.d(TAG, "Test provider $provider removed. Real location restored.")
+    private fun notification(status: MockStatus): Notification {
+        val openApp = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val stop = PendingIntent.getService(this, 1,
+            Intent(this, MockLocationService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) Notification.Builder(this, CHANNEL_ID)
+            else @Suppress("DEPRECATION") Notification.Builder(this)
+        return builder
+            .setContentTitle(if (status.phase == MockPhase.RUNNING) "模擬定位執行中" else "正在啟動模擬定位")
+            .setContentText(status.target?.let { "座標：" + it.latitude + ", " + it.longitude })
+            .setSmallIcon(android.R.drawable.ic_menu_mylocation)
+            .setContentIntent(openApp)
+            .setOngoing(true)
+            .addAction(Notification.Action.Builder(null, "停止定位", stop).build())
+            .build()
+    }
+
+    companion object {
+        private const val TAG = "MockLocationService"
+        private const val CHANNEL_ID = "MockLocationServiceChannel"
+        private const val NOTIFICATION_ID = 1
+        private const val ACTION_STOP = "com.example.mocklocation.STOP"
+    }
+}
+
+private class AndroidMockProviderAccess(
+    private val context: Context,
+    private val manager: LocationManager
+) : MockProviderAccess {
+    override fun isLocationEnabled() = LocationManagerCompat.isLocationEnabled(manager)
+
+    override fun add(provider: String) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            manager.addTestProvider(provider, ProviderProperties.Builder()
+                .setHasAltitudeSupport(true)
+                .setHasSpeedSupport(true)
+                .setHasBearingSupport(true)
+                .setPowerUsage(ProviderProperties.POWER_USAGE_LOW)
+                .setAccuracy(ProviderProperties.ACCURACY_FINE)
+                .build())
+        } else {
+            addLegacyProvider(provider)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    @android.annotation.SuppressLint("WrongConstant")
+    private fun addLegacyProvider(provider: String) {
+        // Before API 31 this overload uses Criteria's constants (same underlying values).
+        manager.addTestProvider(provider, false, false, false, false, true, true, true,
+            android.location.Criteria.POWER_LOW, android.location.Criteria.ACCURACY_FINE)
+    }
+
+    override fun enable(provider: String) = manager.setTestProviderEnabled(provider, true)
+
+    override fun push(provider: String, target: Coordinates) {
+        manager.setTestProviderLocation(provider, Location(provider).apply {
+            latitude = target.latitude
+            longitude = target.longitude
+            altitude = 0.0
+            speed = 0f
+            bearing = 0f
+            accuracy = 3f
+            time = System.currentTimeMillis()
+            elapsedRealtimeNanos = SystemClock.elapsedRealtimeNanos()
+            extras = android.os.Bundle().apply {
+                putInt("satellites", 12)
+                putInt("satellitesInView", 15)
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "Error removing test provider: ${e.message}")
-        }
+        })
     }
 
-    override fun onBind(intent: Intent?): IBinder? {
-        // 不需要 bind
-        return null
-    }
+    override fun remove(provider: String) = manager.removeTestProvider(provider)
 
-    private fun createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val serviceChannel = NotificationChannel(
-                CHANNEL_ID,
-                "Mock Location Service Channel",
-                NotificationManager.IMPORTANCE_DEFAULT
-            )
-            val manager = getSystemService(NotificationManager::class.java)
-            manager?.createNotificationChannel(serviceChannel)
-        }
+    @Suppress("DEPRECATION")
+    override fun diagnostics(): String {
+        val appOps = try {
+            val ops = context.getSystemService(Context.APP_OPS_SERVICE) as android.app.AppOpsManager
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ops.unsafeCheckOpNoThrow(android.app.AppOpsManager.OPSTR_MOCK_LOCATION,
+                    android.os.Process.myUid(), context.packageName)
+            } else {
+                ops.checkOpNoThrow(android.app.AppOpsManager.OPSTR_MOCK_LOCATION,
+                    android.os.Process.myUid(), context.packageName)
+            }
+            when (mode) {
+                android.app.AppOpsManager.MODE_ALLOWED -> "allowed（系統已允許）"
+                android.app.AppOpsManager.MODE_IGNORED -> "ignored（系統忽略）"
+                android.app.AppOpsManager.MODE_ERRORED -> "errored（系統拒絕）"
+                android.app.AppOpsManager.MODE_DEFAULT -> "default（未明確授權）"
+                android.app.AppOpsManager.MODE_FOREGROUND -> "foreground（僅前景）"
+                else -> "mode=" + mode
+            }
+        } catch (e: Exception) { "無法讀取：" + e.javaClass.simpleName }
+        val version = context.packageManager.getPackageInfo(context.packageName, 0).versionName
+        return "版本：" + version + "；Android " + Build.VERSION.RELEASE +
+            "（API " + Build.VERSION.SDK_INT + "）\n裝置：" + Build.MANUFACTURER + " " + Build.MODEL +
+            "\n套件：" + context.packageName + "\n模擬定位 AppOps：" + appOps
     }
 }

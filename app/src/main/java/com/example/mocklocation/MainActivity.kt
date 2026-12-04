@@ -1,25 +1,29 @@
 package com.example.mocklocation
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
-import android.content.Context
-import android.content.SharedPreferences
+import android.os.Handler
+import android.os.Looper
+import android.view.View
+import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
 import android.widget.Spinner
+import android.widget.TextView
 import android.widget.Toast
-import android.view.View
-import android.widget.AdapterView
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
-import org.json.JSONArray
-import org.json.JSONObject
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import com.google.android.gms.maps.CameraUpdateFactory
+import com.google.android.gms.common.ConnectionResult
+import com.google.android.gms.common.GoogleApiAvailability
 import com.google.android.gms.maps.GoogleMap
 import com.google.android.gms.maps.OnMapReadyCallback
 import com.google.android.gms.maps.SupportMapFragment
@@ -28,250 +32,326 @@ import com.google.android.gms.maps.model.Marker
 import com.google.android.gms.maps.model.MarkerOptions
 
 class MainActivity : AppCompatActivity(), OnMapReadyCallback {
-
-    private lateinit var map: GoogleMap
-    private var selectedMarker: Marker? = null
-    private var selectedLatLng: LatLng? = null
-
-    private val PERMISSIONS_REQUEST_CODE = 100
-
-    private lateinit var sharedPreferences: SharedPreferences
-    private val PREF_NAME = "MockLocations"
-    private val KEY_LOCATIONS = "saved_locations"
-
-    data class SavedLocation(val name: String, val lat: Double, val lng: Double)
-
-    private val savedLocationsList = mutableListOf<SavedLocation>()
-    private lateinit var spinnerAdapter: ArrayAdapter<String>
+    private var map: GoogleMap? = null
+    private var marker: Marker? = null
+    private lateinit var preferences: SharedPreferences
+    private var catalog = LocationCatalog()
+    private var selectedId: String? = null
+    private var storageReady = true
+    private lateinit var latitude: EditText
+    private lateinit var longitude: EditText
+    private lateinit var locationName: EditText
+    private lateinit var spinner: Spinner
+    private lateinit var adapter: ArrayAdapter<String>
+    private val mapLoadHandler = Handler(Looper.getMainLooper())
+    private var mapTilesLoaded = false
+    private var playServicesAvailable = false
+    private val mapLoadTimeout = Runnable {
+        if (!mapTilesLoaded) findViewById<TextView>(R.id.tvMapLoadStatus).setText(R.string.map_load_delayed)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
-
-        sharedPreferences = getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-
-        // 檢查並請求所需權限
-        checkAndRequestPermissions()
-
-        // 載入已儲存的地點
-        loadSavedLocations()
-
-        // 初始化 Google Map
-        val mapFragment = supportFragmentManager
-            .findFragmentById(R.id.map) as SupportMapFragment
-        mapFragment.getMapAsync(this)
-
-        val btnStartMock: Button = findViewById(R.id.btnStartMock)
-        val btnStopMock: Button = findViewById(R.id.btnStopMock)
-
-        val etLatitude: EditText = findViewById(R.id.etLatitude)
-        val etLongitude: EditText = findViewById(R.id.etLongitude)
-        val etLocationName: EditText = findViewById(R.id.etLocationName)
-        val btnSaveLocation: Button = findViewById(R.id.btnSaveLocation)
-        val spinnerLocations: Spinner = findViewById(R.id.spinnerLocations)
-
-        // 設定 Spinner Adapter
-        spinnerAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, getSpinnerNames())
-        spinnerAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
-        spinnerLocations.adapter = spinnerAdapter
-
-        // 儲存地點按鈕邏輯
-        btnSaveLocation.setOnClickListener {
-            val latStr = etLatitude.text.toString()
-            val lngStr = etLongitude.text.toString()
-            val name = etLocationName.text.toString()
-
-            if (latStr.isEmpty() || lngStr.isEmpty() || name.isEmpty()) {
-                Toast.makeText(this, "請填寫完整資訊 (名稱、緯度、經度)", Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
-            }
-
-            try {
-                val lat = latStr.toDouble()
-                val lng = lngStr.toDouble()
-                saveLocation(name, lat, lng)
-
-                // 更新 Spinner 列表
-                spinnerAdapter.clear()
-                spinnerAdapter.addAll(getSpinnerNames())
-                spinnerAdapter.notifyDataSetChanged()
-
-                // 清空輸入框
-                etLocationName.text.clear()
-
-                Toast.makeText(this, "儲存成功", Toast.LENGTH_SHORT).show()
-
-                // 選擇剛存的項目
-                spinnerLocations.setSelection(savedLocationsList.size) // The size includes the default "請選擇..." at index 0
-            } catch (e: NumberFormatException) {
-                Toast.makeText(this, "經緯度格式錯誤", Toast.LENGTH_SHORT).show()
-            }
+        @Suppress("DEPRECATION")
+        val version = packageManager.getPackageInfo(packageName, 0).versionName
+        supportActionBar?.title = getString(R.string.app_name) + " " + version
+        latitude = findViewById(R.id.etLatitude)
+        longitude = findViewById(R.id.etLongitude)
+        locationName = findViewById(R.id.etLocationName)
+        spinner = findViewById(R.id.spinnerLocations)
+        preferences = getSharedPreferences("MockLocations", Context.MODE_PRIVATE)
+        try {
+            catalog = LocationCodec.decode(preferences.getString("saved_locations", "[]") ?: "[]")
+        } catch (_: Exception) {
+            // Never overwrite an unreadable user's collection with an empty list.
+            storageReady = false
+            findViewById<TextView>(R.id.tvLocationMessage).setText(R.string.location_load_failed)
         }
-
-        // 下拉選單選擇邏輯
-        spinnerLocations.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+        selectedId = savedInstanceState?.getString("selected_location_id")
+        adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, mutableListOf<String>())
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        spinner.adapter = adapter
+        refreshLocations(selectedId)
+        selectedLocation()?.let { fillFields(it) }
+        spinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                if (position > 0) {
-                    val location = savedLocationsList[position - 1] // position 0 is "請選擇..."
-                    val latLng = LatLng(location.lat, location.lng)
-
-                    // 更新輸入框
-                    etLatitude.setText(location.lat.toString())
-                    etLongitude.setText(location.lng.toString())
-                    etLocationName.setText(location.name)
-
-                    // 更新地圖標記和視角
-                    selectedLatLng = latLng
-                    if (::map.isInitialized) {
-                        if (selectedMarker == null) {
-                            selectedMarker = map.addMarker(MarkerOptions().position(latLng).title(location.name))
-                        } else {
-                            selectedMarker?.position = latLng
-                            selectedMarker?.title = location.name
-                        }
-                        map.animateCamera(CameraUpdateFactory.newLatLng(latLng))
-                    }
-                }
+                val selected = catalog.locations.getOrNull(position - 1)
+                if (selected?.id == selectedId) return
+                selectedId = selected?.id
+                if (selected != null) fillFields(selected)
+                else locationName.text.clear()
+                updateLocationControls()
             }
-
-            override fun onNothingSelected(parent: AdapterView<*>?) {}
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
         }
 
-
-        // 開始打卡定位
-        btnStartMock.setOnClickListener {
-            val target = selectedLatLng
-            if (target != null) {
-                startMockLocationService(target.latitude, target.longitude)
-                Toast.makeText(this, "開始模擬定位：${target.latitude}, ${target.longitude}", Toast.LENGTH_SHORT).show()
-            } else {
-                Toast.makeText(this, "請先在地圖上點選一個位置", Toast.LENGTH_SHORT).show()
+        findViewById<Button>(R.id.btnSaveLocation).setOnClickListener { saveLocation(null) }
+        findViewById<Button>(R.id.btnUpdateLocation).setOnClickListener {
+            selectedId?.let { saveLocation(it) }
+        }
+        findViewById<Button>(R.id.btnDeleteLocation).setOnClickListener { confirmDelete() }
+        findViewById<Button>(R.id.btnDeduplicate).setOnClickListener { confirmDeduplicate() }
+        findViewById<Button>(R.id.btnStartMock).setOnClickListener { startMock() }
+        findViewById<Button>(R.id.btnStopMock).setOnClickListener {
+            val previous = MockServiceStatus.status.value ?: MockStatus()
+            MockServiceStatus.publish(previous.copy(phase = MockPhase.STOPPING))
+            if (!stopService(Intent(this, MockLocationService::class.java))) {
+                MockServiceStatus.publish(MockStatus())
             }
         }
-
-        // 停止定位
-        btnStopMock.setOnClickListener {
-            stopMockLocationService()
-            Toast.makeText(this, "停止模擬定位，恢復真實GPS", Toast.LENGTH_SHORT).show()
+        MockServiceStatus.status.observe(this) { renderStatus(it) }
+        findViewById<TextView>(R.id.tvMapLoadStatus).setOnClickListener { showMapDiagnostics() }
+        playServicesAvailable = GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(this) ==
+            ConnectionResult.SUCCESS
+        if (playServicesAvailable) {
+            (supportFragmentManager.findFragmentById(R.id.map) as SupportMapFragment).getMapAsync(this)
+        } else {
+            findViewById<TextView>(R.id.tvMapLoadStatus).setText(R.string.map_play_services_unavailable)
         }
+        requestPermissionsIfNeeded()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (!mapTilesLoaded && playServicesAvailable) mapLoadHandler.postDelayed(mapLoadTimeout, 20_000)
+    }
+
+    override fun onStop() {
+        mapLoadHandler.removeCallbacks(mapLoadTimeout)
+        super.onStop()
+    }
+
+    private fun showMapDiagnostics() {
+        val report = MapDiagnostics.report(this)
+        AlertDialog.Builder(this)
+            .setTitle(R.string.map_diagnostics)
+            .setMessage(report)
+            .setPositiveButton(R.string.map_retry) { _, _ -> recreate() }
+            .setNeutralButton(R.string.copy_diagnostics) { _, _ ->
+                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                clipboard.setPrimaryClip(android.content.ClipData.newPlainText(getString(R.string.map_diagnostics), report))
+                toast(R.string.diagnostics_copied)
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putString("selected_location_id", selectedId)
+        super.onSaveInstanceState(outState)
     }
 
     override fun onMapReady(googleMap: GoogleMap) {
         map = googleMap
-
-        // 預設視角設定在使用者的指定位置
-        val defaultLocation = LatLng(22.730522, 120.321092)
-        map.moveCamera(CameraUpdateFactory.newLatLngZoom(defaultLocation, 15f))
-
-        // 點擊地圖時放置或移動 Marker，並記錄經緯度
-        map.setOnMapClickListener { latLng ->
-            selectedLatLng = latLng
-            if (selectedMarker == null) {
-                selectedMarker = map.addMarker(MarkerOptions().position(latLng).title("打卡位置"))
-            } else {
-                selectedMarker?.position = latLng
-            }
-
-            // 同步更新經緯度輸入框
-            findViewById<EditText>(R.id.etLatitude).setText(latLng.latitude.toString())
-            findViewById<EditText>(R.id.etLongitude).setText(latLng.longitude.toString())
+        // onMapReady only means the SDK is initialized, not that authorization or tiles succeeded.
+        googleMap.setOnMapLoadedCallback {
+            mapTilesLoaded = true
+            mapLoadHandler.removeCallbacks(mapLoadTimeout)
+            findViewById<TextView>(R.id.tvMapLoadStatus).visibility = View.GONE
+        }
+        googleMap.moveCamera(CameraUpdateFactory.newLatLngZoom(LatLng(22.730522, 120.321092), 15f))
+        readCoordinates(showError = false)?.let { showMarker(it, locationName.text.toString()) }
+        googleMap.setOnMapClickListener {
+            latitude.setText(it.latitude.toString())
+            longitude.setText(it.longitude.toString())
+            showMarker(Coordinates(it.latitude, it.longitude), locationName.text.toString())
         }
     }
 
-    private fun getSpinnerNames(): List<String> {
-        val names = mutableListOf("請選擇儲存的地點...")
-        names.addAll(savedLocationsList.map { it.name })
-        return names
+    private fun selectedLocation() = catalog.locations.firstOrNull { it.id == selectedId }
+
+    private fun fillFields(location: SavedLocation) {
+        latitude.setText(location.coordinates.latitude.toString())
+        longitude.setText(location.coordinates.longitude.toString())
+        locationName.setText(location.name)
+        showMarker(location.coordinates, location.name)
     }
 
-    private fun startMockLocationService(lat: Double, lng: Double) {
-        val intent = Intent(this, MockLocationService::class.java).apply {
-            putExtra("LAT", lat)
-            putExtra("LNG", lng)
+    private fun showMarker(coordinates: Coordinates, title: String) {
+        if (!coordinates.isValid) return
+        val currentMap = map ?: return
+        val position = LatLng(coordinates.latitude, coordinates.longitude)
+        if (marker == null) marker = currentMap.addMarker(MarkerOptions().position(position).title(title))
+        else {
+            marker?.position = position
+            marker?.title = title
         }
-
-        // 依照 Android 版本決定如何啟動 Service
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            startForegroundService(intent)
-        } else {
-            startService(intent)
-        }
+        currentMap.animateCamera(CameraUpdateFactory.newLatLng(position))
     }
 
-    private fun stopMockLocationService() {
-        val intent = Intent(this, MockLocationService::class.java)
-        stopService(intent)
+    private fun refreshLocations(id: String?) {
+        selectedId = id?.takeIf { wanted -> catalog.locations.any { it.id == wanted } }
+        adapter.clear()
+        adapter.add(getString(R.string.select_location))
+        // Coordinates disambiguate legacy entries with the same name.
+        adapter.addAll(catalog.locations.map {
+            it.name + " (" + it.coordinates.latitude + ", " + it.coordinates.longitude + ")"
+        })
+        adapter.notifyDataSetChanged()
+        spinner.setSelection(catalog.locations.indexOfFirst { it.id == selectedId } + 1)
+        updateLocationControls()
     }
 
-    private fun checkAndRequestPermissions() {
-        val permissionsToRequest = mutableListOf<String>()
-
-        // 基本位置權限
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
-            permissionsToRequest.add(Manifest.permission.ACCESS_FINE_LOCATION)
-        }
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
-            permissionsToRequest.add(Manifest.permission.ACCESS_COARSE_LOCATION)
-        }
-
-        // Android 13+ 需要通知權限才能顯示 Foreground Service Notification
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                permissionsToRequest.add(Manifest.permission.POST_NOTIFICATIONS)
-            }
-        }
-
-        if (permissionsToRequest.isNotEmpty()) {
-            ActivityCompat.requestPermissions(this, permissionsToRequest.toTypedArray(), PERMISSIONS_REQUEST_CODE)
-        }
+    private fun updateLocationControls() {
+        findViewById<Button>(R.id.btnSaveLocation).isEnabled = storageReady
+        findViewById<Button>(R.id.btnUpdateLocation).isEnabled = storageReady && selectedId != null
+        findViewById<Button>(R.id.btnDeleteLocation).isEnabled = storageReady && selectedId != null
+        findViewById<Button>(R.id.btnDeduplicate).isEnabled = storageReady &&
+            catalog.withoutExactDuplicates().locations.size < catalog.locations.size
+        if (storageReady) findViewById<TextView>(R.id.tvLocationMessage).text = selectedLocation()?.let {
+            getString(R.string.editing_location, it.name)
+        } ?: getString(R.string.location_help)
     }
 
-    private fun loadSavedLocations() {
-        savedLocationsList.clear()
-        val jsonString = sharedPreferences.getString(KEY_LOCATIONS, "[]")
+    private fun readCoordinates(showError: Boolean = true): Coordinates? {
+        val coordinates = Coordinates.parse(latitude.text.toString(), longitude.text.toString())
+        if (coordinates == null && showError) {
+            latitude.error = getString(R.string.latitude_range)
+            longitude.error = getString(R.string.longitude_range)
+        } else if (coordinates != null) {
+            latitude.error = null
+            longitude.error = null
+        }
+        return coordinates
+    }
+
+    private fun saveLocation(id: String?) {
+        if (!storageReady) return
+        val coordinates = readCoordinates() ?: return
         try {
-            val jsonArray = JSONArray(jsonString)
-            for (i in 0 until jsonArray.length()) {
-                val obj = jsonArray.getJSONObject(i)
-                val name = obj.getString("name")
-                val lat = obj.getDouble("lat")
-                val lng = obj.getDouble("lng")
-                savedLocationsList.add(SavedLocation(name, lat, lng))
+            val updated = catalog.save(id, locationName.text.toString(), coordinates)
+            if (!persist(updated)) return
+            refreshLocations(id ?: catalog.locations.last().id)
+            selectedLocation()?.let { fillFields(it) }
+            toast(if (id == null) R.string.location_added else R.string.location_updated)
+        } catch (e: LocationValidationException) {
+            val message = when (e.problem) {
+                LocationProblem.EMPTY_NAME -> R.string.name_required
+                LocationProblem.INVALID_COORDINATES -> R.string.coordinates_invalid
+                LocationProblem.DUPLICATE_NAME -> R.string.duplicate_name
+                LocationProblem.DUPLICATE_COORDINATES -> R.string.duplicate_coordinates
+                LocationProblem.NOT_FOUND -> R.string.location_not_found
             }
+            toast(message)
+        }
+    }
+
+    private fun persist(next: LocationCatalog): Boolean {
+        val saved = try {
+            preferences.edit().putString("saved_locations", LocationCodec.encode(next)).commit()
+        } catch (_: Exception) { false }
+        if (!saved) {
+            toast(R.string.location_save_failed)
+            return false
+        }
+        catalog = next
+        return true
+    }
+
+    private fun confirmDelete() {
+        val selected = selectedLocation() ?: return
+        AlertDialog.Builder(this).setTitle(R.string.delete_location)
+            .setMessage(getString(R.string.delete_confirmation, selected.name,
+                selected.coordinates.latitude.toString(), selected.coordinates.longitude.toString()))
+            .setNegativeButton(R.string.cancel, null)
+            .setPositiveButton(R.string.delete_location) { _, _ ->
+                if (persist(catalog.delete(selected.id))) {
+                    refreshLocations(null)
+                    locationName.text.clear()
+                    latitude.text.clear()
+                    longitude.text.clear()
+                    marker?.remove()
+                    marker = null
+                    toast(R.string.location_deleted)
+                }
+            }.show()
+    }
+
+    private fun confirmDeduplicate() {
+        val deduplicated = catalog.withoutExactDuplicates()
+        val count = catalog.locations.size - deduplicated.locations.size
+        if (count == 0) return
+        AlertDialog.Builder(this).setTitle(R.string.deduplicate_locations)
+            .setMessage(getString(R.string.deduplicate_confirmation, count))
+            .setNegativeButton(R.string.cancel, null)
+            .setPositiveButton(R.string.confirm) { _, _ ->
+                val previous = selectedLocation()
+                if (persist(deduplicated)) {
+                    val retained = catalog.locations.firstOrNull { it.id == previous?.id }
+                        ?: catalog.locations.firstOrNull {
+                            it.name.trim().equals(previous?.name?.trim(), ignoreCase = true) &&
+                                it.coordinates == previous?.coordinates
+                        }
+                    refreshLocations(retained?.id)
+                    retained?.let { fillFields(it) }
+                    toast(R.string.deduplicated)
+                }
+            }.show()
+    }
+
+    private fun startMock() {
+        val coordinates = readCoordinates() ?: return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
+            != PackageManager.PERMISSION_GRANTED) {
+            toast(R.string.location_permission_required)
+            requestPermissionsIfNeeded()
+            return
+        }
+        showMarker(coordinates, locationName.text.toString())
+        // Read the current form, never an old map selection.
+        MockServiceStatus.publish(MockStatus(MockPhase.STARTING, coordinates))
+        try {
+            ContextCompat.startForegroundService(this, Intent(this, MockLocationService::class.java).apply {
+                putExtra("LAT", coordinates.latitude)
+                putExtra("LNG", coordinates.longitude)
+            })
         } catch (e: Exception) {
-            e.printStackTrace()
+            MockServiceStatus.publish(MockStatus(MockPhase.ERROR, coordinates,
+                getString(R.string.start_failed) + (e.message ?: "")))
         }
     }
 
-    private fun saveLocation(name: String, lat: Double, lng: Double) {
-        savedLocationsList.add(SavedLocation(name, lat, lng))
-        saveListToPreferences()
-    }
-
-    private fun saveListToPreferences() {
-        val jsonArray = JSONArray()
-        for (loc in savedLocationsList) {
-            val obj = JSONObject()
-            obj.put("name", loc.name)
-            obj.put("lat", loc.lat)
-            obj.put("lng", loc.lng)
-            jsonArray.put(obj)
+    private fun renderStatus(status: MockStatus) {
+        val text = when (status.phase) {
+            MockPhase.STOPPED -> getString(R.string.status_stopped)
+            MockPhase.STARTING -> getString(R.string.status_starting)
+            MockPhase.RUNNING -> getString(R.string.status_running,
+                status.target?.latitude.toString(), status.target?.longitude.toString())
+            MockPhase.STOPPING -> getString(R.string.status_stopping)
+            MockPhase.ERROR -> getString(R.string.status_error, status.detail)
         }
-        sharedPreferences.edit().putString(KEY_LOCATIONS, jsonArray.toString()).apply()
+        findViewById<TextView>(R.id.tvMockStatus).text = text
+        val transitioning = status.phase == MockPhase.STARTING || status.phase == MockPhase.STOPPING
+        findViewById<Button>(R.id.btnStartMock).apply {
+            isEnabled = !transitioning
+            setText(if (status.phase == MockPhase.RUNNING) R.string.update_mock else R.string.start_mock)
+        }
+        findViewById<Button>(R.id.btnStopMock).isEnabled =
+            status.phase == MockPhase.RUNNING || status.phase == MockPhase.STARTING
     }
 
-    override fun onRequestPermissionsResult(
-        requestCode: Int,
-        permissions: Array<out String>,
-        grantResults: IntArray
-    ) {
+    private fun requestPermissionsIfNeeded() {
+        val needed = mutableListOf<String>()
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
+            != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.ACCESS_FINE_LOCATION)
+            needed.add(Manifest.permission.ACCESS_COARSE_LOCATION)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+            != PackageManager.PERMISSION_GRANTED) needed.add(Manifest.permission.POST_NOTIFICATIONS)
+        if (needed.isNotEmpty()) ActivityCompat.requestPermissions(this, needed.toTypedArray(), 100)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>,
+        grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == PERMISSIONS_REQUEST_CODE) {
-            if (grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }) {
-                // 權限已全部取得
-            } else {
-                Toast.makeText(this, "需要位置權限與通知權限才能正常運作", Toast.LENGTH_LONG).show()
-            }
+        if (requestCode == 100 && ContextCompat.checkSelfPermission(this,
+                Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            toast(R.string.location_permission_required)
         }
     }
+
+    private fun toast(message: Int) = Toast.makeText(this, message, Toast.LENGTH_LONG).show()
 }

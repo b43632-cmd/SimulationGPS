@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
     >
 
     <!-- 取得粗略與精確位置權限 -->
@@ -8,7 +9,12 @@
 
     <!-- 啟用 Mock Location 的權限 -->
     <!-- 注意: 應用程式必須在開發者選項中被選為「模擬位置應用程式」 -->
-    <uses-permission android:name="android.permission.ACCESS_MOCK_LOCATION" />
+    <!-- This is a dedicated mock-location tool. Android Settings uses this declaration
+         to list the app in the mock-location picker; access is granted through AppOps,
+         not a runtime request for this signature permission. Keep it in all variants.
+         See AOSP MockLocationAppPreferenceController / AppPicker. -->
+    <uses-permission android:name="android.permission.ACCESS_MOCK_LOCATION"
+        tools:ignore="MockLocation,ProtectedPermissions" />
 
     <!-- 前景服務權限 (Android 9+) -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -32,7 +38,7 @@
         <!-- Google Maps API Key 設置 -->
         <meta-data
             android:name="com.google.android.geo.API_KEY"
-            android:value="AIzaSyDLvaCw7YWxfRIAQqCJ1IJ3-4Q6U2yf_3Q" />
+            android:value="${MAPS_API_KEY}" />
 
         <activity
             android:name=".MainActivity"

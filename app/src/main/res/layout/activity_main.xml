@@ -12,6 +12,28 @@
         android:layout_height="0dp"
         android:layout_weight="1" />
 
+    <TextView
+        android:id="@+id/tvMapLoadStatus"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:minHeight="48dp"
+        android:padding="12dp"
+        android:gravity="center_vertical"
+        android:clickable="true"
+        android:focusable="true"
+        android:background="?android:attr/selectableItemBackground"
+        android:accessibilityLiveRegion="polite"
+        android:text="@string/map_loading" />
+
+    <ScrollView
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:fillViewport="true">
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical">
     <!-- 儲存地點區塊 -->
     <LinearLayout
         android:layout_width="match_parent"
@@ -73,6 +95,49 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
             android:minHeight="48dp" />
+
+        <TextView
+            android:id="@+id/tvLocationMessage"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:paddingVertical="8dp"
+            android:text="@string/location_help" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal">
+            <Button
+                android:id="@+id/btnUpdateLocation"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="@string/update_location" />
+            <Button
+                android:id="@+id/btnDeleteLocation"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="@string/delete_location" />
+        </LinearLayout>
+        <Button
+            android:id="@+id/btnDeduplicate"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/deduplicate_locations" />
+        <TextView
+            android:id="@+id/tvMockStatus"
+            android:textIsSelectable="true"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:accessibilityLiveRegion="polite"
+            android:text="@string/status_stopped"
+            android:textStyle="bold"
+            android:paddingVertical="8dp" />
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/mock_status_note" />
     </LinearLayout>
 
     <LinearLayout
@@ -99,4 +164,6 @@
             android:layout_marginStart="8dp" />
     </LinearLayout>
 
+    </LinearLayout>
+    </ScrollView>
 </LinearLayout>

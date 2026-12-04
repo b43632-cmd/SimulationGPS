@@ -1,0 +1,6 @@
+# Copy to local.properties (ignored by Git), or supply MAPS_API_KEY via the environment.
+# Use a real Maps SDK for Android key. Do not commit credentials.
+MAPS_API_KEY=YOUR_MAPS_API_KEY
+
+# Optional when ANDROID_HOME is configured:
+# sdk.dir=C:/Users/your-user/AppData/Local/Android/Sdk
